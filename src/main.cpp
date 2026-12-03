@@ -836,9 +836,12 @@ void setup() {
   xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
 }
 
+static bool debugClock = false;   // serial 'c': force the clock on (for screenshots)
+
 static void updateClockMode() {
   bool want = timeValid() && !isPlaying && (status == ST_NOTHING || status == ST_PLAYING) &&
               ((status == ST_NOTHING && !hasArt) || millis() - lastActiveMs > CLOCK_AFTER_MS);
+  if (debugClock && timeValid()) want = true;
   if (want && !clockShown) {
     clockShown = true;
     cancelOverlays();
@@ -854,8 +857,49 @@ static void updateClockMode() {
   }
 }
 
+// Serial debug commands (for screenshots; harmless otherwise):
+//   s      dump the screen as raw RGB565, in on-screen orientation ("DUMP w h\n" + bytes + "\nEND\n")
+//   i      show the info strip for 60 s
+//   c      toggle forcing the clock on
+//   0-5    switch clock style
+static void serialCommands() {
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == 's') {
+      uint16_t *fb = gfx->getFramebuffer();
+      uint16_t *snap = (uint16_t *)ps_malloc(W * H * 2);
+      if (!snap) { Serial.println("ERR no memory"); continue; }
+      for (int y = 0; y < H; y++)                       // undo the panel rotation (matches blit())
+        for (int x = 0; x < W; x++) {
+          int idx;
+          switch (SCREEN_ROTATION) {
+            case 1: idx = x * W + (W - 1 - y); break;
+            case 2: idx = (H - 1 - y) * W + (W - 1 - x); break;
+            case 3: idx = (H - 1 - x) * W + y; break;
+            default: idx = y * W + x;
+          }
+          snap[y * W + x] = fb[idx];
+        }
+      Serial.printf("DUMP %d %d\n", W, H);
+      Serial.write((uint8_t *)snap, W * H * 2);
+      Serial.print("\nEND\n");
+      free(snap);
+    } else if (ch == 'i') {
+      showInfo(60000);
+    } else if (ch == 'c') {
+      debugClock = !debugClock;
+      Serial.printf("Debug clock %s\n", debugClock ? "on" : "off");
+    } else if (ch >= '0' && ch < '0' + clockface::STYLE_COUNT) {
+      clockStyle = ch - '0';
+      if (clockShown) drawClock(true);
+      Serial.printf("Clock style %d\n", clockStyle);
+    }
+  }
+}
+
 void loop() {
   static Status shownStatus = ST_BOOT;
+  serialCommands();
   static bool down = false, swiping = false;
   static int16_t x0, y0;
   static uint32_t t0;
