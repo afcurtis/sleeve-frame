@@ -24,6 +24,7 @@
 #include <base64.h>
 #include "secrets.h"
 #include "clockface.h"
+#include "eventlog.h"
 
 // ---------------------------------------------------------------- settings
 #define SHOW_FEEDBACK        1        // brief icon on tap + brightness bar while swiping (0 = fully invisible)
@@ -557,7 +558,7 @@ static bool refreshAccessToken() {
   String body = http.getString();
   http.end();
   if (code != 200) {
-    Serial.printf("Token refresh failed: %d %s\n", code, body.c_str());
+    elogP("Token refresh failed: %d %.120s", code, body.c_str());
     return false;
   }
   JsonDocument doc;
@@ -568,7 +569,7 @@ static bool refreshAccessToken() {
     refreshToken = doc["refresh_token"].as<String>();
     prefs.putString("rt", refreshToken);
   }
-  Serial.println("Access token refreshed");
+  elog("Access token refreshed");
   return true;
 }
 
@@ -591,7 +592,7 @@ static int apiCall(const char *method, const String &path, String *out = nullptr
     if (code == 429) {
       int wait = api.header("Retry-After").toInt();
       backoffUntil = millis() + max(wait, 5) * 1000UL;
-      Serial.printf("Rate limited, waiting %ds\n", max(wait, 5));
+      elogP("Rate limited, waiting %ds", max(wait, 5));
     }
     if (out && code == 200) *out = api.getString();
     else api.getString();               // drain so the connection can be reused
@@ -681,10 +682,13 @@ static bool downloadAndDecode(const String &url) {
 
 static void pollNowPlaying() {
   String body;
+  static int lastCode = 0; static bool lastPlaying = false;
   int code = apiCall("GET", "/v1/me/player/currently-playing?additional_types=episode&market=from_token", &body);
+  if (code != lastCode && code != 200) elogP("Spotify poll -> %d%s", code, code == 204 || code == 202 ? " (nothing playing per Spotify)" : "");
+  if (code != 200) lastCode = code;
   if (code == 204 || code == 202) { isPlaying = false; status = ST_NOTHING; return; }
   if (code == -100) { status = ST_AUTH_FAIL; return; }
-  if (code != 200) { Serial.printf("Poll failed: %d\n", code); return; }
+  if (code != 200) return;
 
   JsonDocument filter;
   filter["is_playing"] = true;
@@ -706,6 +710,8 @@ static void pollNowPlaying() {
 
   isPlaying = doc["is_playing"] | false;
   status = ST_PLAYING;
+  if (lastCode != 200 || isPlaying != lastPlaying) elogP("Spotify poll -> 200, %s", isPlaying ? "playing" : "paused");
+  lastCode = 200; lastPlaying = isPlaying;
   if (isPlaying) lastActiveMs = millis();
 
   JsonObject item = doc["item"];
@@ -735,7 +741,7 @@ static void pollNowPlaying() {
     if (downloadAndDecode(best)) currentArtUrl = best;
   }
   if (newTrack && id[0]) {
-    Serial.printf("Now playing: %s\n", track.title);
+    elog("Now playing: %s", track.title);
     trackChanged = true;                         // set after the art so the strip lands on the new cover
   }
 }
@@ -750,7 +756,7 @@ static void runCommand(Cmd c) {
       code = apiCall("PUT", isPlaying ? "/v1/me/player/play" : "/v1/me/player/pause");
       break;
   }
-  Serial.printf("Command %d -> %d\n", c, code);
+  elog("Command %d -> %d", c, code);
   if (code == 404) Serial.println("No active Spotify device — start playback on a device first");
   if (code == 403) Serial.println("Forbidden — playback control needs Premium");
 }
@@ -760,13 +766,18 @@ static void connectWiFi() {
   status = ST_WIFI;
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  Serial.print("WiFi");
+  uint32_t start = millis();
+  int attempt = 0;
+  elogP("WiFi connecting to %s", WIFI_SSID);
   while (WiFi.status() != WL_CONNECTED) {
+    attempt++;
     WiFi.disconnect();
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) { delay(500); Serial.print('.'); }  // retry every 15 s
+    for (int i = 0; i < 20 && WiFi.status() != WL_CONNECTED; i++) delay(500);  // retry every 10 s
+    if (WiFi.status() != WL_CONNECTED) elogP("WiFi attempt %d failed: %s", attempt, wlStatusStr(WiFi.status()));
   }
-  Serial.printf(" connected, IP %s\n", WiFi.localIP().toString().c_str());
+  elogP("WiFi connected in %.1fs (attempt %d), IP %s, RSSI %d", (millis() - start) / 1000.0f, attempt,
+        WiFi.localIP().toString().c_str(), WiFi.RSSI());
 }
 
 static void netTask(void *) {
@@ -805,6 +816,8 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\nSleeve Frame");
+  elogBegin();
+  elogP("Boot (reset: %s)", resetReasonStr());
 
   if (!psramFound()) Serial.println("WARNING: no PSRAM");
   art = (uint16_t *)ps_calloc(W * H, 2);
@@ -846,12 +859,12 @@ static void updateClockMode() {
     clockShown = true;
     cancelOverlays();
     drawClock(true);
-    Serial.println("Clock on");
+    elogP("Clock on (status %d, playing %d, idle %lus)", status, isPlaying, (unsigned long)((millis() - lastActiveMs) / 1000));
   } else if (!want && clockShown) {
     clockShown = false;
     cancelOverlays();
     if (hasArt) blit(0, 0, art, W, H);
-    Serial.println("Clock off");
+    elogP("Clock off (status %d, playing %d)", status, isPlaying);
   } else if (clockShown) {
     drawClock(false);
   }
@@ -859,6 +872,7 @@ static void updateClockMode() {
 
 // Serial debug commands (for screenshots; harmless otherwise):
 //   s      dump the screen as raw RGB565, in on-screen orientation ("DUMP w h\n" + bytes + "\nEND\n")
+//   l      dump the event log (flash + RAM)
 //   i      show the info strip for 60 s
 //   c      toggle forcing the clock on
 //   0-5    switch clock style
@@ -884,6 +898,8 @@ static void serialCommands() {
       Serial.write((uint8_t *)snap, W * H * 2);
       Serial.print("\nEND\n");
       free(snap);
+    } else if (ch == 'l') {
+      elogDump();
     } else if (ch == 'i') {
       showInfo(60000);
     } else if (ch == 'c') {
