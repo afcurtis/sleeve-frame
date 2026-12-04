@@ -710,7 +710,7 @@ static void pollNowPlaying() {
 
   isPlaying = doc["is_playing"] | false;
   status = ST_PLAYING;
-  if (lastCode != 200 || isPlaying != lastPlaying) elogP("Spotify poll -> 200, %s", isPlaying ? "playing" : "paused");
+  if (lastCode != 200 || isPlaying != lastPlaying) elog("Spotify poll -> 200, %s", isPlaying ? "playing" : "paused");
   lastCode = 200; lastPlaying = isPlaying;
   if (isPlaying) lastActiveMs = millis();
 
