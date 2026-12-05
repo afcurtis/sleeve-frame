@@ -184,7 +184,11 @@ static float blMaxDuty = 1023;   // full scale of the PWM resolution set in setu
 
 static void writeBacklight(float level) {
   float p = constrain(level, 0.0f, 100.0f) / 100.0f;
-  int duty = max(1, (int)(powf(p, 2.2f) * blMaxDuty + 0.5f));  // perceptual curve
+  // The panel goes dark below ~16/1023 duty (old 15% setting), so the curve starts at a floor
+  // just above that. The very bottom of the swipe (BRIGHT_MIN) is still fully off, on purpose.
+  if (level <= BRIGHT_MIN) { ledcWrite(0, 0); return; }
+  const float floorDuty = 18.0f * blMaxDuty / 1023.0f;
+  int duty = (int)(floorDuty + powf(p, 2.2f) * (blMaxDuty - floorDuty) + 0.5f);  // perceptual curve
   ledcWrite(0, duty);
 }
 static void applyBacklight() { snapBacklight = true; }
@@ -1011,7 +1015,9 @@ void loop() {
     if (!swiping && abs(dy) > 25 && abs(dy) > abs(dx)) swiping = true;
     if (swiping) {
       float b = constrain(startBright - dy * 100.0f / SWIPE_FULL_RANGE_PX, BRIGHT_MIN, BRIGHT_MAX);
-      if (fabsf(b - targetLevel()) >= 1.0f) {
+      // Always land exactly on the ends (BRIGHT_MIN = off), even if the last step is under 1%.
+      bool atEnd = (b == BRIGHT_MIN || b == BRIGHT_MAX) && b != targetLevel();
+      if (atEnd || fabsf(b - targetLevel()) >= 1.0f) {
         if (clockShown) clockBrightness = b;
         else {
           brightness = b;
