@@ -8,8 +8,8 @@
 //   swipe up / down       -> brightness
 //
 // Clock: retro 7-segment clock + date when nothing has played for 2 minutes.
-// Auto-dim: from local sunset (LOCATION_LAT/LON), fade to 30% over 2 hours. A manual swipe
-// after sunset wins for the rest of the night. Boots at 90%.
+// Auto-brightness: at sunrise album art and clock both default to 75%, at sunset to 40%
+// (LOCATION_LAT/LON). A manual swipe holds until the next sunrise/sunset or a reboot.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -36,8 +36,7 @@ static const uint32_t POLL_IDLE_MS     = 10000;
 static const uint32_t CLOCK_AFTER_MS   = 1UL * 60UL * 1000UL;   // clock replaces art after 1 min of nothing playing
 static const uint32_t INFO_NEW_TRACK_MS = 6000;                  // info strip on a new song
 static const uint32_t INFO_TAP_MS       = 5000;                  // info strip after tapping the top
-static const float    BRIGHT_BOOT = 90, BRIGHT_NIGHT = 30, BRIGHT_CLOCK = 25, BRIGHT_MIN = 3, BRIGHT_MAX = 100;
-static const uint32_t DIM_FADE_SECS = 2 * 3600;                  // sunset -> night brightness over 2 h
+static const float    BRIGHT_DAY = 75, BRIGHT_NIGHT = 40, BRIGHT_MIN = 3, BRIGHT_MAX = 100;
 static const int      SWIPE_FULL_RANGE_PX = 320;                 // swipe this far = 0..100%
 // Location for sunset dimming. Set your own in secrets.h; defaults to central London.
 #ifndef LOCATION_LAT
@@ -103,11 +102,12 @@ static volatile bool isPlaying = false;
 static volatile bool artReady = false;          // net task -> UI: staging holds a new image
 static volatile bool trackChanged = false;      // net task -> UI: show the info strip
 static volatile uint32_t lastActiveMs = 0;      // last time something was playing
+static volatile uint32_t lastPollMs = 0;        // net task -> heartbeat: when the last poll finished
+static volatile int lastPollCode = 0;           // ... and its HTTP code
 
 static uint16_t *art, *staging, *scratch;       // 480x480 RGB565 buffers in PSRAM
 static uint16_t *clockBuf;                      // the rendered clock face
 static bool hasArt = false;
-static int clockStyle = 0;
 static Preferences prefs;
 
 // ---------------------------------------------------------------- helpers
@@ -170,22 +170,21 @@ static void sunTimes(time_t now, time_t &rise, time_t &set) {
 }
 
 // ================================================================ BACKLIGHT
-static float brightness = BRIGHT_BOOT;
-static bool dimOverride = false;      // user swiped after sunset: leave brightness alone tonight
-static bool dimActive = false;
-static time_t fadeStart = 0;
-static float fadeFrom = 0;
+static float brightness = BRIGHT_DAY;
+static int sunPeriod = -1;            // -1 unknown (no time yet), 0 day, 1 night
 
-static float clockBrightness = BRIGHT_CLOCK;   // separate level while the clock is up
+static float clockBrightness = BRIGHT_DAY;    // separate level while the clock is up
 static float shownLevel = 0;                    // what the backlight is actually at (eases toward target)
 static bool snapBacklight = false;              // jump straight to target (while swiping)
 static bool clockShown = false;
 
 static float targetLevel() { return clockShown ? clockBrightness : brightness; }
 
+static float blMaxDuty = 1023;   // full scale of the PWM resolution set in setup()
+
 static void writeBacklight(float level) {
   float p = constrain(level, 0.0f, 100.0f) / 100.0f;
-  int duty = max(1, (int)(powf(p, 2.2f) * 4095.0f + 0.5f));  // perceptual curve, 12-bit PWM
+  int duty = max(1, (int)(powf(p, 2.2f) * blMaxDuty + 0.5f));  // perceptual curve
   ledcWrite(0, duty);
 }
 static void applyBacklight() { snapBacklight = true; }
@@ -211,24 +210,13 @@ static void updateAutoDim() {
   if (!timeValid()) return;
   time_t now = time(nullptr), rise, set;
   sunTimes(now, rise, set);
-  bool night = now >= set || now < rise;
-  if (!night) {
-    if (dimActive && !dimOverride) { brightness = BRIGHT_BOOT; applyBacklight(); }  // morning: back up
-    dimActive = dimOverride = false;
-    fadeStart = 0;
-    return;
-  }
-  if (dimOverride) return;
-  if (!fadeStart) {                     // first second of the night (or booted after dark)
-    fadeStart = now; fadeFrom = brightness;
-    struct tm t; localtime_r(&set, &t);
-    Serial.printf("Night: fading %.0f%% -> %.0f%% (sunset was %02d:%02d)\n", fadeFrom, BRIGHT_NIGHT, t.tm_hour, t.tm_min);
-  }
-  if (fadeFrom <= BRIGHT_NIGHT) return;
-  float p = constrain((now - fadeStart) / (float)DIM_FADE_SECS, 0.0f, 1.0f);
-  float target = fadeFrom + (BRIGHT_NIGHT - fadeFrom) * p;
-  if (fabsf(target - brightness) > 0.05f) { brightness = target; applyBacklight(); }
-  dimActive = true;
+  int period = (now >= set || now < rise) ? 1 : 0;
+  if (period == sunPeriod) return;
+  // Boot (first valid time) or a sunrise/sunset crossing: reset both levels to the period
+  // default; the backlight glides there. Swipes after this hold until the next crossing.
+  sunPeriod = period;
+  brightness = clockBrightness = period ? BRIGHT_NIGHT : BRIGHT_DAY;
+  Serial.printf("%s: art + clock -> %.0f%%\n", period ? "Night" : "Day", brightness);
 }
 
 static bool isNight() {
@@ -423,7 +411,7 @@ static void updateInfo() {
 static const int ICON_R = 56;
 static uint32_t iconHideAt = 0, barHideAt = 0;
 static int iconCx = 0;
-static const int BAR_X = 446, BAR_Y = 70, BAR_W = 16, BAR_H = 260;
+static const int BAR_X = 418, BAR_Y = 10, BAR_W = 52, BAR_H = 28;   // small % readout, top right
 
 static void drawIcon(Cmd c, bool playingAfter) {
   int cx = (c == CMD_PREV) ? 80 : (c == CMD_NEXT) ? 400 : 240, cy = 240;
@@ -461,9 +449,12 @@ static void drawBrightnessBar(float level, uint32_t forMs = 900) {
   for (int r = 0; r < BAR_H; r++)
     for (int c = 0; c < BAR_W; c++) scratch[r * BAR_W + c] = dim565(img[(BAR_Y + r) * W + BAR_X + c]);
   blit(BAR_X, BAR_Y, scratch, BAR_W, BAR_H);
-  gfx->drawRoundRect(BAR_X, BAR_Y, BAR_W, BAR_H, 7, 0x4208);
-  int fill = (int)(BAR_H * level / 100);
-  gfx->fillRoundRect(BAR_X + 2, BAR_Y + BAR_H - fill, BAR_W - 4, fill, 5, clockShown ? 0x8410 : WHITE);
+  char buf[5]; snprintf(buf, sizeof buf, "%d", (int)(level + 0.5f));
+  int len = strlen(buf);
+  gfx->setTextSize(2);
+  gfx->setTextColor(clockShown ? 0x8410 : WHITE);
+  gfx->setCursor(BAR_X + BAR_W - 6 - len * 12, BAR_Y + 7);
+  gfx->print(buf);
   barHideAt = millis() + forMs;
 }
 
@@ -513,14 +504,12 @@ static void showNewArt() {
 // ---------------------------------------------------------------- vintage clock
 // Renders the face off-screen and blits it. Repaints on the minute (CRT: every second for the cursor).
 static void drawClock(bool force) {
-  static int lastMin = -1, lastSec = -1;
-  static bool needsSeconds = false;
+  static int lastMin = -1;
   time_t now = time(nullptr);
   struct tm t; localtime_r(&now, &t);
-  bool tick = needsSeconds && t.tm_sec != lastSec;
-  if (!force && t.tm_min == lastMin && !tick) return;
-  lastMin = t.tm_min; lastSec = t.tm_sec;
-  needsSeconds = clockface::render(clockStyle, t, force, clockBuf);
+  if (!force && t.tm_min == lastMin) return;
+  lastMin = t.tm_min;
+  clockface::render(t, clockBuf);
   blit(0, 0, clockBuf, W, H);
 #if SHOW_FEEDBACK
   if (barHideAt) drawBrightnessBar(clockBrightness, max<int32_t>(1, (int32_t)(barHideAt - millis())));
@@ -595,7 +584,9 @@ static int apiCall(const char *method, const String &path, String *out = nullptr
       elogP("Rate limited, waiting %ds", max(wait, 5));
     }
     if (out && code == 200) *out = api.getString();
-    else api.getString();               // drain so the connection can be reused
+    // Drain so the connection can be reused, but only if a body can follow: a 204 has none, and
+    // reading one on a kept-alive connection blocks forever ("Connecting..." when nothing plays).
+    else if (code > 0 && code != 204 && code != 304) api.getString();
     api.end();
     if (code == 401 && attempt == 0) { accessToken = ""; continue; }
     if (code < 0) { apiTls.stop(); }    // drop a broken keep-alive connection
@@ -684,6 +675,7 @@ static void pollNowPlaying() {
   String body;
   static int lastCode = 0; static bool lastPlaying = false;
   int code = apiCall("GET", "/v1/me/player/currently-playing?additional_types=episode&market=from_token", &body);
+  lastPollMs = millis(); lastPollCode = code;
   if (code != lastCode && code != 200) elogP("Spotify poll -> %d%s", code, code == 204 || code == 202 ? " (nothing playing per Spotify)" : "");
   if (code != 200) lastCode = code;
   if (code == 204 || code == 202) { isPlaying = false; status = ST_NOTHING; return; }
@@ -780,18 +772,77 @@ static void connectWiFi() {
         WiFi.localIP().toString().c_str(), WiFi.RSSI());
 }
 
+// ================================================================ WEATHER (Open-Meteo, no key)
+static const uint32_t WEATHER_EVERY_MS = 15UL * 60UL * 1000UL, WEATHER_RETRY_MS = 60UL * 1000UL;
+static const uint32_t WEATHER_STALE_MS = 2UL * 60UL * 60UL * 1000UL;   // hide if no update for 2 h
+
+static const char *weatherWord(int code) {   // WMO weather code -> 3 letters
+  if (code < 0) return "";
+  if (code <= 1) return "CLR";
+  if (code == 2) return "PTC";
+  if (code == 3) return "CLD";
+  if (code == 45 || code == 48) return "FOG";
+  if (code >= 51 && code <= 57) return "DRZ";
+  if (code >= 61 && code <= 67) return "RAN";
+  if (code >= 71 && code <= 77) return "SNO";
+  if (code >= 80 && code <= 82) return "SHR";
+  if (code >= 85 && code <= 86) return "SNO";
+  if (code >= 95) return "STM";
+  return "";
+}
+
+static bool fetchWeather() {
+  char url[260];
+  snprintf(url, sizeof(url),
+           "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code"
+           "&daily=temperature_2m_max,weather_code&forecast_days=2&timezone=auto",
+           (double)LOCATION_LAT, (double)LOCATION_LON);
+  WiFiClientSecure tls;
+  tls.setInsecure();
+  tls.setHandshakeTimeout(8);                      // seconds; never let weather block Spotify
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(8000);
+  http.begin(tls, url);
+  int code = http.GET();
+  String body = code == 200 ? http.getString() : String();
+  http.end();
+  if (code != 200) { elog("Weather fetch failed: %d", code); return false; }
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return false;
+  JsonVariant cur = doc["current"], day = doc["daily"];
+  if (cur["temperature_2m"].isNull() || day["temperature_2m_max"][1].isNull()) return false;
+  clockface::Weather w = {};
+  w.now = (int)lroundf(cur["temperature_2m"].as<float>());
+  w.hi = (int)lroundf(day["temperature_2m_max"][1].as<float>());
+  strlcpy(w.nowWord, weatherWord(cur["weather_code"] | -1), sizeof(w.nowWord));
+  strlcpy(w.tmrWord, weatherWord(day["weather_code"][1] | -1), sizeof(w.tmrWord));
+  w.ok = true;
+  clockface::weather = w;                          // picked up on the clock's next repaint
+  return true;
+}
+
 static void netTask(void *) {
   apiTls.setInsecure();
+  apiTls.setHandshakeTimeout(8);   // seconds; the default (120 s) let a stalled handshake freeze polling
   api.setReuse(true);
+  api.setConnectTimeout(8000);
   api.setTimeout(8000);
   connectWiFi();
   configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com");
   loadRefreshToken();
   if (strlen(SPOTIFY_REFRESH_TOKEN) == 0) { status = ST_AUTH_FAIL; Serial.println("No refresh token in secrets.h"); }
 
-  uint32_t nextPoll = 0;
+  uint32_t nextPoll = 0, nextWeather = millis() + 20000, weatherOkAt = 0;   // first weather after Spotify is up
   int quickPolls = 0;
   for (;;) {
+    if ((int32_t)(millis() - nextWeather) >= 0 && WiFi.status() == WL_CONNECTED) {
+      if (fetchWeather()) { weatherOkAt = millis(); nextWeather = millis() + WEATHER_EVERY_MS; }
+      else {
+        nextWeather = millis() + WEATHER_RETRY_MS;
+        if (weatherOkAt && millis() - weatherOkAt > WEATHER_STALE_MS) clockface::weather.ok = false;
+      }
+    }
     int32_t wait = (int32_t)(nextPoll - millis());
     Cmd c;
     if (xQueueReceive(cmdQueue, &c, pdMS_TO_TICKS(max(wait, (int32_t)0)))) {
@@ -824,21 +875,19 @@ void setup() {
   staging = (uint16_t *)ps_calloc(W * H, 2);
   scratch = (uint16_t *)ps_calloc(W * H, 2);
 
-  ledcSetup(0, 5000, 12);
+  // 25 kHz keeps the backlight from whining (5 kHz was audible). The LEDC clock here is 40 MHz,
+  // so freq x 2^bits must stay under that: 25 kHz allows 10-bit.
+  if (!ledcSetup(0, 25000, 10)) { ledcSetup(0, 5000, 12); blMaxDuty = 4095; }
   ledcAttachPin(PIN_BL, 0);
   ledcWrite(0, 0);
 
   gfx->begin();
   gfx->fillScreen(BLACK);
-  applyBacklight();                         // boots at BRIGHT_BOOT
+  applyBacklight();                         // boots at BRIGHT_DAY
   updateBacklight();
 
   clockBuf = (uint16_t *)ps_calloc(W * H, 2);
   if (!clockface::begin(gfx)) Serial.println("WARNING: clock canvas allocation failed");
-  clockface::blitFn = blit;
-  prefs.begin("frame", false);
-  clockStyle = prefs.getInt("style", 0) % clockface::STYLE_COUNT;
-  prefs.end();
 
   touchBegin();
   drawStatus("Connecting...", WIFI_SSID);
@@ -905,17 +954,31 @@ static void serialCommands() {
     } else if (ch == 'c') {
       debugClock = !debugClock;
       Serial.printf("Debug clock %s\n", debugClock ? "on" : "off");
-    } else if (ch >= '0' && ch < '0' + clockface::STYLE_COUNT) {
-      clockStyle = ch - '0';
-      if (clockShown) drawClock(true);
-      Serial.printf("Clock style %d\n", clockStyle);
     }
+  }
+}
+
+// Heartbeat to the flash log, run from the UI loop so it still fires if the network task hangs:
+// every 10 min the last poll's age, code and play state, plus an immediate line when polls stall.
+static void heartbeat() {
+  static uint32_t lastBeat = 0; static bool stalled = false;
+  uint32_t now = millis();
+  uint32_t age = lastPollMs ? (now - lastPollMs) / 1000 : 0;
+  bool isStalled = lastPollMs && age > 60;
+  if (isStalled && !stalled) elogP("Polls stalled: last poll %lus ago -> %d", (unsigned long)age, lastPollCode);
+  if (!isStalled && stalled) elogP("Polls resumed");
+  stalled = isStalled;
+  if (now - lastBeat >= 10 * 60 * 1000UL) {
+    lastBeat = now;
+    if (lastPollMs) elogP("Heartbeat: last poll %lus ago -> %d, status %d, playing %d, RSSI %d",
+                          (unsigned long)age, lastPollCode, status, isPlaying, WiFi.RSSI());
   }
 }
 
 void loop() {
   static Status shownStatus = ST_BOOT;
   serialCommands();
+  heartbeat();
   static bool down = false, swiping = false;
   static int16_t x0, y0;
   static uint32_t t0;
@@ -952,7 +1015,6 @@ void loop() {
         if (clockShown) clockBrightness = b;
         else {
           brightness = b;
-          if (isNight()) dimOverride = true;  // your choice wins for the rest of the night
         }
         applyBacklight();
 #if SHOW_FEEDBACK
@@ -965,10 +1027,7 @@ void loop() {
     int dx = x - x0, dy = y - y0;
     if (!swiping && abs(dx) < 40 && abs(dy) < 40 && millis() - t0 < 800) {
       if (y < H / 5 && clockShown) {
-        clockStyle = (clockStyle + 1) % clockface::STYLE_COUNT;
-        prefs.begin("frame", false); prefs.putInt("style", clockStyle); prefs.end();
-        Serial.printf("Tap (%d,%d) -> clock style %d\n", x, y, clockStyle);
-        drawClock(true);
+        // top of the clock: nothing to toggle
       } else if (y < H / 5 && hasArt) {
         Serial.printf("Tap (%d,%d) -> info %s\n", x, y, infoHideAt ? "off" : "on");
         if (infoHideAt) hideInfo(); else showInfo(INFO_TAP_MS);
