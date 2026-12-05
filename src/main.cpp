@@ -482,6 +482,30 @@ static void cancelOverlays() {
 #endif
 }
 
+// Short message band (e.g. a failed Spotify command), over the art or the clock.
+static const char *volatile toastMsg = nullptr;   // set by the network task, shown by the UI
+static uint32_t toastHideAt = 0;
+static const int TOAST_Y = 330, TOAST_H = 44;
+
+static void drawToast(const char *msg) {
+  if (!hasArt && !clockShown) return;
+  uint16_t *img = screenImage();
+  for (int r = 0; r < TOAST_H; r++)
+    for (int c = 0; c < W; c++) scratch[r * W + c] = dim565(img[(TOAST_Y + r) * W + c]);
+  blit(0, TOAST_Y, scratch, W, TOAST_H);
+  gfx->setTextSize(2);
+  gfx->setTextColor(WHITE);
+  gfx->setCursor((W - (int)strlen(msg) * 12) / 2, TOAST_Y + 15);
+  gfx->print(msg);
+  toastHideAt = millis() + 2500;
+}
+
+static void hideToast() {
+  if (!toastHideAt || (int32_t)(millis() - toastHideAt) < 0) return;
+  restoreRegion(0, TOAST_Y, W, TOAST_H);
+  toastHideAt = 0;
+}
+
 static void hideInfo() {
   if (!infoHideAt) return;
   restoreRegion(0, INFO_Y, W, INFO_H);
@@ -572,7 +596,7 @@ static bool ensureToken() {
 }
 
 // Calls the Web API. Retries once after a 401. Returns HTTP status (negative = transport error).
-static int apiCall(const char *method, const String &path, String *out = nullptr) {
+static int apiCall(const char *method, const String &path, String *out = nullptr, const char *body = nullptr) {
   for (int attempt = 0; attempt < 2; attempt++) {
     if (!ensureToken()) return -100;
     api.begin(apiTls, "https://api.spotify.com" + path);
@@ -581,7 +605,10 @@ static int apiCall(const char *method, const String &path, String *out = nullptr
     api.collectHeaders(keys, 1);
     int code;
     if (strcmp(method, "GET") == 0) code = api.GET();
-    else { api.addHeader("Content-Length", "0"); code = api.sendRequest(method, (uint8_t *)nullptr, 0); }
+    else if (body) {
+      api.addHeader("Content-Type", "application/json");
+      code = api.sendRequest(method, (uint8_t *)body, strlen(body));
+    } else { api.addHeader("Content-Length", "0"); code = api.sendRequest(method, (uint8_t *)nullptr, 0); }
     if (code == 429) {
       int wait = api.header("Retry-After").toInt();
       backoffUntil = millis() + max(wait, 5) * 1000UL;
@@ -742,19 +769,45 @@ static void pollNowPlaying() {
   }
 }
 
+// After a long pause Spotify drops the playback session and player commands return 404
+// (no active device). Pick a device it still lists (last active first) and transfer playback
+// to it, which also resumes. Fails if no Spotify client is running (e.g. the phone app was killed).
+static int resumeOnAvailableDevice() {
+  String body;
+  int code = apiCall("GET", "/v1/me/player/devices", &body);
+  if (code != 200) return code;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return -1;
+  String id;
+  for (JsonObject d : doc["devices"].as<JsonArray>()) {
+    if (d["is_restricted"] | false) continue;
+    if (d["is_active"] | false) { id = d["id"].as<String>(); break; }
+    if (id.isEmpty()) id = d["id"].as<String>();
+  }
+  if (id.isEmpty()) { elog("No Spotify devices available"); return 404; }
+  elog("Transferring playback to %s", id.c_str());
+  String req = "{\"device_ids\":[\"" + id + "\"],\"play\":true}";
+  return apiCall("PUT", "/v1/me/player", nullptr, req.c_str());
+}
+
 static void runCommand(Cmd c) {
   int code;
+  bool wantPlay = isPlaying;                   // CMD_TOGGLE: already flipped optimistically by the UI
   switch (c) {
     case CMD_NEXT: code = apiCall("POST", "/v1/me/player/next"); break;
     case CMD_PREV: code = apiCall("POST", "/v1/me/player/previous"); break;
-    default:
-      // isPlaying was already flipped optimistically by the UI
-      code = apiCall("PUT", isPlaying ? "/v1/me/player/play" : "/v1/me/player/pause");
-      break;
+    default: code = apiCall("PUT", wantPlay ? "/v1/me/player/play" : "/v1/me/player/pause"); break;
   }
   elog("Command %d -> %d", c, code);
-  if (code == 404) Serial.println("No active Spotify device — start playback on a device first");
-  if (code == 403) Serial.println("Forbidden — playback control needs Premium");
+  if (code == 404 && (c != CMD_TOGGLE || wantPlay)) {
+    code = resumeOnAvailableDevice();
+    elog("Resume on device -> %d", code);
+    if (code >= 200 && code < 300 && c != CMD_TOGGLE)       // now active; redo the skip
+      code = apiCall("POST", c == CMD_NEXT ? "/v1/me/player/next" : "/v1/me/player/previous");
+  }
+  if (code >= 200 && code < 300) return;
+  if (c == CMD_TOGGLE) isPlaying = !wantPlay;  // undo the optimistic flip
+  toastMsg = code == 404 ? "No active Spotify device" : code == 403 ? "Needs Spotify Premium" : "Spotify command failed";
 }
 
 static void connectWiFi() {
@@ -1052,6 +1105,14 @@ void loop() {
     }
   }
 
+  if (const char *m = toastMsg) {
+    toastMsg = nullptr;
+#if SHOW_FEEDBACK
+    hideOverlays(true);
+#endif
+    drawToast(m);
+  }
+  hideToast();
   if (hasArt && !clockShown) updateInfo();
 #if SHOW_FEEDBACK
   if (hasArt || clockShown) hideOverlays();
