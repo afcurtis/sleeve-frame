@@ -20,6 +20,14 @@
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <JPEGDEC.h>
+// stb_image is only used for CMYK JPEGs, which JPEGDEC can't decode. Keep its big buffers in PSRAM.
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_NO_STDIO
+#define STBI_MALLOC(sz) ps_malloc(sz)
+#define STBI_REALLOC(p, sz) ps_realloc(p, sz)
+#define STBI_FREE(p) free(p)
+#include "stb_image.h"
 #include <Arduino_GFX_Library.h>
 #include <base64.h>
 #include "secrets.h"
@@ -651,27 +659,67 @@ static bool downloadAndDecode(const String &url) {
   http.end();
   if (len > 0 && got != (size_t)len) { free(jpg); Serial.println("Image download incomplete"); return false; }
 
+  // Progressive JPEGs: JPEGDEC decodes only the first (DC) scan, always at 1/8 size. If that scan
+  // carries luma only (common with optimized encoders), chroma reads as zero and RGB output turns
+  // solid green, so decode those as grayscale instead.
+  // Also find the frame's component count: 4 means Adobe CMYK/YCCK, which JPEGDEC can't decode
+  // (it reads only the first channel, giving solid green), so those go through stb_image instead.
+  bool lumaOnly = false;
+  int components = 3;
+  for (size_t i = 0; i + 9 < got; i++) {
+    if (jpg[i] != 0xFF) continue;
+    uint8_t m = jpg[i + 1];
+    if (m == 0xC0 || m == 0xC1 || m == 0xC2) components = jpg[i + 9];
+    if (m == 0xDA) { lumaOnly = jpg[i + 4] == 1; break; }
+  }
+
   static JPEGDEC jpeg;
   static uint16_t *dec = nullptr;
   static int decW, decH;
+  static bool gray;
   bool ok = false;
-  if (jpeg.openRAM(jpg, got, [](JPEGDRAW *d) -> int {
+  if (components == 4) {
+    int w, h, n;
+    uint8_t *rgb = stbi_load_from_memory(jpg, got, &w, &h, &n, 3);
+    if (rgb) {
+      elogP("CMYK cover art: %dx%d via stb_image", w, h);
+      decW = w; decH = h;
+      dec = (uint16_t *)ps_malloc(w * h * 2);
+      if (dec) {
+        for (int i = 0; i < w * h; i++) {
+          const uint8_t *p = rgb + i * 3;
+          dec[i] = ((p[0] >> 3) << 11) | ((p[1] >> 2) << 5) | (p[2] >> 3);
+        }
+        ok = true;
+      }
+      stbi_image_free(rgb);
+    } else Serial.printf("stb_image failed: %s\n", stbi_failure_reason());
+  } else if (jpeg.openRAM(jpg, got, [](JPEGDRAW *d) -> int {
         for (int r = 0; r < d->iHeight; r++) {
           int y = d->y + r;
           if (y >= decH) break;
           int w = min(d->iWidth, decW - d->x);
-          if (w > 0) memcpy(dec + y * decW + d->x, d->pPixels + r * d->iWidth, w * 2);
+          if (w <= 0) continue;
+          uint16_t *dst = dec + y * decW + d->x;
+          if (gray) {
+            const uint8_t *src = (const uint8_t *)d->pPixels + r * d->iWidth;
+            for (int i = 0; i < w; i++) { uint8_t v = src[i]; dst[i] = ((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3); }
+          } else memcpy(dst, d->pPixels + r * d->iWidth, w * 2);
         }
         return 1;
       })) {
+    bool progressive = jpeg.getJPEGType() == JPEG_MODE_PROGRESSIVE;
+    gray = progressive && lumaOnly;
     int scale = 0, opt = 0;
-    while ((jpeg.getWidth() >> scale) > 800 && scale < 3) scale++;
+    if (progressive) scale = 3;
+    else while ((jpeg.getWidth() >> scale) > 800 && scale < 3) scale++;
     if (scale == 1) opt = JPEG_SCALE_HALF; else if (scale == 2) opt = JPEG_SCALE_QUARTER; else if (scale == 3) opt = JPEG_SCALE_EIGHTH;
-    decW = jpeg.getWidth() >> scale; decH = jpeg.getHeight() >> scale;
+    decW = (jpeg.getWidth() + (1 << scale) - 1) >> scale; decH = (jpeg.getHeight() + (1 << scale) - 1) >> scale;
+    if (progressive) elogP("Progressive cover art: %dx%d preview%s", decW, decH, gray ? " (grayscale)" : "");
     dec = (uint16_t *)ps_malloc(decW * decH * 2);
     if (dec) {
       memset(dec, 0, decW * decH * 2);
-      jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
+      jpeg.setPixelType(gray ? EIGHT_BIT_GRAYSCALE : RGB565_LITTLE_ENDIAN);
       ok = jpeg.decode(0, 0, opt);
     }
     jpeg.close();
@@ -761,6 +809,7 @@ static void pollNowPlaying() {
     if (w > bestW || best.isEmpty()) { bestW = w; best = im["url"].as<String>(); }
   }
   if (best.length() && best != currentArtUrl) {
+    Serial.printf("Art URL %s (w %d)\n", best.c_str(), bestW);
     if (downloadAndDecode(best)) currentArtUrl = best;
   }
   if (newTrack && id[0]) {
