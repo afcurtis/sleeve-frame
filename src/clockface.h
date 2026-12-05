@@ -1,5 +1,5 @@
 // Amber VFD clock on black, rendered off-screen into a 480x480 RGB565 buffer:
-// solid 7-segment digits with faint unlit segments, the date, and now / tomorrow weather lines.
+// solid 7-segment digits with faint unlit segments, the date, and now + next two days weather lines.
 #pragma once
 #include <Arduino_GFX_Library.h>
 #include <time.h>
@@ -16,8 +16,8 @@ static const char *MONTHS[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", 
 // Set by the net task, picked up on the next repaint. ok = false hides the weather lines.
 struct Weather {
   bool ok;
-  int now, hi;              // degrees C: now, tomorrow's high
-  char nowWord[4], tmrWord[4];   // 3-letter conditions
+  int now, hi[2];           // degrees C: now, highs for the next two days
+  char nowWord[4], dayWord[2][4];   // 3-letter conditions
 };
 Weather weather = {};
 
@@ -73,15 +73,19 @@ static void drawTime(const struct tm &t) {
 }
 
 // ------------------------------------------------------------ weather
-// Two stacked lines under the date, columns aligned:   NOW  9° CLD
-//                                                      SUN 10° RAN
+// Three stacked lines under the date, columns aligned:   NOW  9° CLD
+//                                                        SUN 10° RAN
+//                                                        MON 12° SUN
 static void drawWeather(const struct tm &t) {
   if (!weather.ok) return;
   char line[20];
+  const int y0 = DIG_Y + DIG_H + 104, dy = 28;
   snprintf(line, sizeof(line), "NOW %3d\xF8 %s", weather.now, weather.nowWord);
-  centerText(line, CW / 2, DIG_Y + DIG_H + 108, 3, DIM);
-  snprintf(line, sizeof(line), "%s %3d\xF8 %s", DAYS[(t.tm_wday + 1) % 7], weather.hi, weather.tmrWord);
-  centerText(line, CW / 2, DIG_Y + DIG_H + 148, 3, DIM);
+  centerText(line, CW / 2, y0, 2, DIM);
+  for (int i = 0; i < 2; i++) {
+    snprintf(line, sizeof(line), "%s %3d\xF8 %s", DAYS[(t.tm_wday + 1 + i) % 7], weather.hi[i], weather.dayWord[i]);
+    centerText(line, CW / 2, y0 + dy * (i + 1), 2, DIM);
+  }
 }
 
 // ------------------------------------------------------------ entry point
