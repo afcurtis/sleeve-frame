@@ -901,7 +901,7 @@ static bool fetchWeather() {
   char url[260];
   snprintf(url, sizeof(url),
            "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code"
-           "&daily=temperature_2m_max,weather_code&forecast_days=3&timezone=auto",
+           "&daily=temperature_2m_max,weather_code&forecast_days=7&timezone=auto",
            (double)LOCATION_LAT, (double)LOCATION_LON);
   WiFiClientSecure tls;
   tls.setInsecure();
@@ -917,10 +917,10 @@ static bool fetchWeather() {
   JsonDocument doc;
   if (deserializeJson(doc, body)) return false;
   JsonVariant cur = doc["current"], day = doc["daily"];
-  if (cur["temperature_2m"].isNull() || day["temperature_2m_max"][2].isNull()) return false;
+  if (cur["temperature_2m"].isNull() || day["temperature_2m_max"][6].isNull()) return false;
   clockface::Weather w = {};
   w.now = (int)lroundf(cur["temperature_2m"].as<float>());
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < 6; i++) {
     w.hi[i] = (int)lroundf(day["temperature_2m_max"][i + 1].as<float>());
     strlcpy(w.dayWord[i], weatherWord(day["weather_code"][i + 1] | -1), sizeof(w.dayWord[i]));
   }
